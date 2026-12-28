@@ -1,0 +1,9 @@
+{
+  "forbid_caps": ["OS", "Dir", "Net", "Clock", "Rand", "Spawn", "IO", "GPU", "Exec"],
+  "forbid_extern": "all",
+  "require_strict_caps": true,
+  "require_viper_proven": true,
+  "require_terminating": true,
+  "allow_contract_weakening": false,
+  "protected_entrypoint": "apply_batch_entry"
+}

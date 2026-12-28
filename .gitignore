@@ -1,0 +1,6 @@
+.tools/
+aion/ledger.cert.json
+*.o
+*.a
+*.so
+*.dylib

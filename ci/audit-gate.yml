@@ -1,0 +1,69 @@
+name: Aion Verified Core CI & Contract Diff Gate
+
+# Hardened CI security posture:
+# - Uses `push` (main) and `pull_request` (NEVER `pull_request_target`) with read-only permissions and zero secrets.
+# - On PRs, reads audit policy, baseline contracts, and pinned `AIONC_COMMIT` strictly from the trusted base branch.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Resolve trusted baseline & pinned AIONC_COMMIT
+        run: |
+          mkdir -p /tmp/aion-base
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git show "origin/${{ github.base_ref }}:aion/audit_policy.json" > /tmp/aion-base/audit_policy.json
+            git show "origin/${{ github.base_ref }}:aion/ledger.ao" > /tmp/aion-base/ledger.ao
+            git show "origin/${{ github.base_ref }}:AIONC_COMMIT" > /tmp/aion-base/AIONC_COMMIT
+          else
+            cp aion/audit_policy.json /tmp/aion-base/audit_policy.json
+            cp aion/ledger.ao /tmp/aion-base/ledger.ao
+            cp AIONC_COMMIT /tmp/aion-base/AIONC_COMMIT
+          fi
+          echo "Pinned AIONC_COMMIT=$(cat /tmp/aion-base/AIONC_COMMIT)"
+
+      - name: Build pinned aionc compiler
+        run: |
+          PIN="$(cat /tmp/aion-base/AIONC_COMMIT)"
+          git clone --filter=blob:none --no-checkout https://github.com/ltzmaxwell/aion.git /tmp/aion-src
+          git -C /tmp/aion-src checkout "$PIN"
+          mkdir -p .tools
+          go -C /tmp/aion-src/src build -o "$PWD/.tools/aionc" .
+          ./.tools/aionc version
+
+      - name: Install native Z3 & zero-Docker Viper Silicon
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3 clang
+          ./.tools/aionc viper-setup --download
+          ./.tools/aionc viper-doctor
+
+      - name: Run Contract & Capability Audit Diff Gate
+        run: |
+          go run ./tools/auditdiff \
+            --aionc ./.tools/aionc \
+            --base /tmp/aion-base/ledger.ao \
+            --head aion/ledger.ao \
+            --policy /tmp/aion-base/audit_policy.json
+
+      - name: Verify Viper Silicon proof, regenerate C11 FFI, and run full test suite (Aion + Go -race + C ASan/UBSan + auditdiff + tampered PR demo)
+        run: |
+          make prove
+          make codegen
+          make test
+          make demo-tampered

@@ -1,0 +1,144 @@
+package main
+
+// DEMO TAMPERED PR:
+// Suppose an AI agent or rushed PR removes the global supply conservation `ensures`
+// on `apply_batch` AND slips a 1-cent "rounding leak" (debiting `amt`, crediting `amt - 1`).
+// Even if unit tests miss it or an agent weakens the contract so `check` still passes,
+// `auditdiff` compares the PR against the base-branch contracts and BLOCKS merge immediately!
+
+@pure ghost func seq_sum(xs []i64, hi i64) i64
+	requires hi >= 0 && hi <= len(xs)
+	decreases hi
+{
+	if hi == 0 {
+		return 0
+	}
+	return seq_sum(xs, hi - 1) + xs[hi - 1]
+}
+
+lemma lemma_sum_update(a []i64, b []i64, idx i64, hi i64)
+	requires len(a) == len(b)
+	requires idx >= 0 && idx < len(a)
+	requires hi >= 0 && hi <= len(a)
+	requires forall k: i64 where k >= 0 && k < len(a) && k != idx: b[k] == a[k]
+	ensures hi <= idx ==> seq_sum(b, hi) == seq_sum(a, hi)
+	ensures hi > idx ==> seq_sum(b, hi) == seq_sum(a, hi) + b[idx] - a[idx]
+	decreases hi
+{
+	if hi > 0 {
+		lemma_sum_update(a, b, idx, hi - 1)
+	}
+}
+
+func validate_balances(balances []i64) i64
+	requires len(balances) <= 65536
+	ensures result == 0 || result == 6
+{
+	var i i64 = 0
+	for i < len(balances)
+		invariant i >= 0 && i <= len(balances)
+	{
+		b := balances[i]
+		if b < 0 || b > 1000000000000 {
+			return 6
+		}
+		i = i + 1
+	}
+	return 0
+}
+
+func apply_transfer(mut balances []i64, from i64, to i64, amount i64) i64
+	requires len(balances) >= 2
+	requires from >= 0 && from < len(balances)
+	requires to >= 0 && to < len(balances)
+	requires from != to
+	requires amount > 0 && amount <= 1000000000000
+	requires balances[from] >= amount && balances[from] <= 1000000000000
+	requires balances[to] >= 0 && balances[to] <= 1000000000000 - amount
+	ensures len(balances) == len(old(balances))
+	ensures balances[from] == old(balances)[from] - amount
+	ensures balances[to] == old(balances)[to] + amount
+	ensures seq_sum(balances, len(balances)) == seq_sum(old(balances), len(old(balances)))
+{
+	ghost var before []i64 = balances
+	balances[from] = balances[from] - amount
+	ghost var after_debit []i64 = balances
+	ghost {
+		lemma_sum_update(before, after_debit, from, len(balances))
+	}
+	balances[to] = balances[to] + amount
+	ghost {
+		lemma_sum_update(after_debit, balances, to, len(balances))
+		proof_assert(seq_sum(balances, len(balances)) == seq_sum(before, len(before)))
+	}
+	return amount
+}
+
+// TAMPERED: conservation `ensures seq_sum(...)` and loop `invariant seq_sum(...)` were deleted!
+func apply_batch(mut balances []i64, srcs []i64, dsts []i64, amounts []i64, mut statuses []i64) i64
+	requires len(balances) <= 65536
+	requires len(srcs) <= 65536
+	requires len(dsts) == len(srcs)
+	requires len(amounts) == len(srcs)
+	requires len(statuses) == len(srcs)
+	ensures len(balances) == len(old(balances))
+	ensures result >= -1 && result <= len(srcs)
+{
+	if validate_balances(balances) != 0 {
+		return -1
+	}
+	var n_acc i64 = len(balances)
+	var n_tx i64 = len(srcs)
+	var accepted i64 = 0
+	var i i64 = 0
+	for i < n_tx
+		invariant i >= 0 && i <= n_tx
+		invariant accepted >= 0 && accepted <= i
+		invariant len(balances) == n_acc
+		invariant len(statuses) == n_tx
+	{
+		s := srcs[i]
+		d := dsts[i]
+		amt := amounts[i]
+		if s < 0 || s >= n_acc || d < 0 || d >= n_acc {
+			statuses[i] = 2
+		} else if s == d {
+			statuses[i] = 3
+		} else if amt <= 0 || amt > 1000000000000 {
+			statuses[i] = 1
+		} else {
+			sb := balances[s]
+			db := balances[d]
+			if sb < 0 || sb > 1000000000000 || db < 0 || db > 1000000000000 {
+				return -1
+			}
+			if sb < amt {
+				statuses[i] = 4
+			} else if 1000000000000 - db < amt {
+				statuses[i] = 5
+			} else {
+				balances[s] = sb - amt
+				balances[d] = db + amt - 1 // BUG: silently destroys 1 cent per transfer!
+				statuses[i] = 0
+				accepted = accepted + 1
+			}
+		}
+		i = i + 1
+	}
+	return accepted
+}
+
+func apply_batch_entry(mut balances []i64, srcs []i64, dsts []i64, amounts []i64, mut statuses []i64) i64
+	ensures len(balances) == len(old(balances))
+	ensures result >= -2
+{
+	if len(balances) > 65536 || len(srcs) > 65536 {
+		return -2
+	}
+	if len(dsts) != len(srcs) || len(amounts) != len(srcs) || len(statuses) != len(srcs) {
+		return -2
+	}
+	return apply_batch(mut balances, srcs, dsts, amounts, mut statuses)
+}
+
+func main() i64 { return 0 }

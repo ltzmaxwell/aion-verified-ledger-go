@@ -1,0 +1,65 @@
+package main
+
+func test_batch_conservation_and_rejections() {
+	var bals []i64 = make([]i64, 3)
+	bals[0] = 1000
+	bals[1] = 500
+	bals[2] = 999999999990
+
+	var srcs []i64 = make([]i64, 6)
+	var dsts []i64 = make([]i64, 6)
+	var amts []i64 = make([]i64, 6)
+	var stats []i64 = make([]i64, 6)
+
+	// 0: valid 0 -> 1 of 250
+	srcs[0] = 0
+	dsts[0] = 1
+	amts[0] = 250
+	// 1: invalid amount (0)
+	srcs[1] = 0
+	dsts[1] = 1
+	amts[1] = 0
+	// 2: out of range account
+	srcs[2] = 0
+	dsts[2] = 9
+	amts[2] = 10
+	// 3: self-transfer
+	srcs[3] = 1
+	dsts[3] = 1
+	amts[3] = 10
+	// 4: insufficient funds (acc 0 has 750)
+	srcs[4] = 0
+	dsts[4] = 1
+	amts[4] = 800
+	// 5: overflow ceiling (acc 2 has 10^12 - 10, +20 exceeds ceiling)
+	srcs[5] = 1
+	dsts[5] = 2
+	amts[5] = 20
+
+	accepted := apply_batch_entry(mut bals, srcs, dsts, amts, mut stats)
+	assert(accepted == 1, "expected 1 accepted")
+	assert(stats[0] == 0, "tx0 ok")
+	assert(stats[1] == 1, "tx1 invalid amount")
+	assert(stats[2] == 2, "tx2 invalid account")
+	assert(stats[3] == 3, "tx3 self transfer")
+	assert(stats[4] == 4, "tx4 insufficient funds")
+	assert(stats[5] == 5, "tx5 balance overflow")
+	assert(bals[0] == 750, "bal0 == 750")
+	assert(bals[1] == 750, "bal1 == 750")
+	assert(bals[2] == 999999999990, "bal2 unchanged")
+}
+
+func test_bad_initial_balance_and_lengths() {
+	var neg []i64 = make([]i64, 2)
+	neg[0] = -5
+	neg[1] = 100
+	var empty []i64 = make([]i64, 0)
+	var s []i64 = make([]i64, 0)
+	assert(apply_batch_entry(mut neg, empty, empty, empty, mut s) == -1, "negative initial balance rejected")
+
+	var okb []i64 = make([]i64, 2)
+	okb[0] = 10
+	okb[1] = 20
+	var one []i64 = make([]i64, 1)
+	assert(apply_batch_entry(mut okb, one, empty, empty, mut s) == -2, "mismatched lengths rejected")
+}
