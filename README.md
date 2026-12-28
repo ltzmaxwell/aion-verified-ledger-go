@@ -43,35 +43,42 @@ make bench          # Batch size benchmark: Pure Go vs Aion cgo (flat & wire)
 
 256 accounts, random valid transfers, 0 Go heap allocations (`0 B/op`, `0 allocs/op`):
 
-| Batch Size (`nTx`) | Pure Go (`ApplyBatchGo`) | Aion Verified Core (`ApplyBatchAion`, cgo) | Aion Wire (`ApplyBatchWireAion`, cgo) | Throughput (Aion cgo) |
-| ---: | ---: | ---: | ---: | ---: |
-| `1` | `101.5 ns` | `552.8 ns` | `655.9 ns` | `1.8M tx/s` |
-| `10` | `113.5 ns` | `583.7 ns` | `804.1 ns` | `17.1M tx/s` |
-| `100` | `232.3 ns` | `1,072 ns` | `1,313 ns` | `93.3M tx/s` |
-| `1,000` | `1,278 ns` | `4,555 ns` | `6,344 ns` | `219.5M tx/s` |
-| `10,000` | `12,026 ns` | `48,203 ns` | `55,111 ns` | `207.5M tx/s` |
+| Batch Size (`nTx`) | Pure Go (`ApplyBatchGo`) | Aion Stateless (`ApplyBatchAion`, cgo) | **Aion Stateful (`Handle.ApplyBatch`, cgo)** | Aion Wire (`ApplyBatchWireAion`, cgo) | Handle Throughput |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `1` | `173.8 ns` | `918.7 ns` | **`557.0 ns`** | `1,074 ns` | `1.8M tx/s` |
+| `10` | `174.4 ns` | `990.1 ns` | **`594.1 ns`** | `1,156 ns` | `16.8M tx/s` |
+| `100` | `338.7 ns` | `1,500 ns` | **`1,104 ns`** | `2,091 ns` | `90.6M tx/s` |
+| `1,000` | `2,027 ns` | `6,579 ns` | **`6,207 ns`** | `10,607 ns` | `161.1M tx/s` |
+| `10,000` | `21,359 ns` | `70,880 ns` | **`48,816 ns`** | `86,394 ns` | **`204.9M tx/s`** |
 
-- Without `--viper-opt`, `old(balances)` postcondition checks caused RC=2 copy-on-write slice cloning (`1.35 ms` at `tx=10,000`); enabling `--viper-opt` eliminated the proven postcondition clones and sped up `tx=10,000` by **28×** (`48.2 µs`).
-- Remaining ~4× gap vs plain Go at `tx=10,000` (`4.8 ns/tx` vs `1.2 ns/tx`) is the copy-in/copy-out boundary + `--atomic-rc` uniqueness check. At **~200M verified tx/s** (`48 µs` per 10k batch), the boundary cost is negligible next to any DB or RPC call.
+- **Stateful `Handle` (`ledger/ledger_handle.go`):** keeps balances resident inside Aion memory, reuses pre-allocated scratch buffers (zero per-batch `malloc`/`free`), serializes per-handle access safely across goroutines, and permanently **poisons the handle** (`ErrHandlePoisoned`) if an internal trap ever fires. At `tx=10,000`, `Handle.ApplyBatch` is **1.45× faster** than stateless cgo and within **2.28×** of plain Go (`4.88 ns/tx` = **205M verified transfers/sec**).
+- **Why `--viper-opt` matters:** without `--viper-opt`, `old(balances)` postcondition checks keep RC=2 and trigger `O(N)` CoW clones (`1.35 ms` at `tx=10,000`); `--viper-opt` eliminates proven postcondition snapshots for a **28× speedup**.
 
 ---
 
-## 4. Honest TCB & Architectural Findings for Future `aionc build --lib`
+## 4. Zero-POSIX Freestanding C11 & WebAssembly (`wasm32`) Support
+
+Using `aionc emit-c --freestanding --no-main --viper-opt` (introduced in [`ltzmaxwell/aion#87`](https://github.com/ltzmaxwell/aion/pull/87)):
+- [`ffi/ledger_wasm_gen.c`](ffi/ledger_wasm_gen.c) (**34 KB**, down from 155 KB) depends **only** on `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, and `<limits.h>` — zero POSIX, zero libc, zero WASI.
+- [`ffi/ledger_wasm.c`](ffi/ledger_wasm.c) exports `alloc_buf`, `free_buf`, `live_allocs`, and `apply_batch_wire` over linear memory (`__builtin_wasm_memory_grow`) and compiles with `clang --target=wasm32 -O2 -std=c11 -ffreestanding -c` into a **5.3 KB** `wasm32` object file ready for `wasm-ld` + pure-Go `wazero` execution.
+
+---
+
+## 5. Honest TCB & Architectural Findings for Future `aionc build --lib`
 
 **Trusted Computing Base (what must be trusted for the proof to hold):**
 - Pinned `aionc` frontend, prover, Viper emitter, and C11 code generator (`AIONC_COMMIT`);
 - Viper Silicon + Z3 SMT solver;
-- Host C11 compiler (`clang`) and the ~140-line FFI wrapper [`ffi/ledger_ffi.c`](ffi/ledger_ffi.c);
+- Host C11 compiler (`clang`) and the FFI wrapper [`ffi/ledger_ffi.c`](ffi/ledger_ffi.c);
 - Base-branch CI policy ([`aion/audit_policy.json`](aion/audit_policy.json)) and `tools/auditdiff`.
 
-**Concrete engineering lessons uncovered by building this handwritten embedding first (before touching `aionc/src/`):**
-1. **`aionc audit --viper` vs `check --viper` parity gap:** `aionc check --viper` discharges Tier-1 `unknown` ghost/`seq_sum` obligations via Viper Silicon (`status=proven, unknown=0`), whereas `aionc audit --viper` currently clears only `tier2_pending` and leaves those 6 ghost obligations as `unknown` (`status=partial`). Until fixed in `src/audit.go`, `tools/auditdiff` runs both `aionc audit` (capability/extern/termination) and `aionc check --viper` (full Silicon proof).
-2. **WASM (`wazero`) blocked by monolithic POSIX C runtime prelude:** `aionc`'s generated C11 prelude (~155 KB) unconditionally includes POSIX `<sys/socket.h>`, `<pthread.h>`, `<sys/un.h>`, `<unistd.h>` even for zero-capability pure packages. Splitting a freestanding pure-compute C runtime prelude (no POSIX headers when capabilities are empty) is the prerequisite for compiling Aion verified cores cleanly to `wasm32` / `wazero` (avoiding `cgo` entirely).
-3. **`--viper-opt` is mandatory for `old(slice)` contracts in hot loops:** otherwise runtime postcondition snapshots bump Perceus RC to 2 and trigger `O(N)` CoW clones on every write.
-4. **First-class `aionc build --lib` requirements proven here:** must default to `--atomic-rc`, reject/recheck `requires` on exported symbols, emit non-`main` symbols without tree-shaking exported functions, and wire a C-local trap fence instead of calling `exit(1)`.
+**Concrete compiler improvements landed in [`ltzmaxwell/aion#87`](https://github.com/ltzmaxwell/aion/pull/87) directly from building this embedding:**
+1. **Fixed `aionc audit --viper` ghost/`seq_sum` discharge parity** with `aionc check --viper` (plus `--no-viper-daemon`).
+2. **Added first-class `aionc emit-c [--freestanding] [--no-main]`**, removing the `CC=capture_c.sh` workaround and unlocking 5.3 KB zero-POSIX `wasm32` builds for pure zero-capability cores.
+3. **Remaining `aionc build --lib` design criteria validated here:** default `--atomic-rc` (or per-handle single-threaded isolation), mandatory zero-`requires` / runtime-rechecked exported entrypoints, no dead-code elimination of exported symbols, and built-in trap fences returning error codes instead of `exit(1)`.
 
 ---
 
-## 5. License
+## 6. License
 
 The Go/C embedding wrapper, tests, and `tools/auditdiff` in this repository are licensed under the [MIT License](LICENSE). The pinned Aion compiler (`aionc`) fetched from [`ltzmaxwell/aion`](https://github.com/ltzmaxwell/aion) is governed by its own repository license.

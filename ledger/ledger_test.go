@@ -251,11 +251,104 @@ func TestForcedTrapDoesNotCrashGoHost(t *testing.T) {
 	}
 }
 
+func TestStatefulHandleMultiBatchConcurrencyAndPoison(t *testing.T) {
+	// 1. Multi-batch differential parity vs pure Go.
+	initBals := []int64{5000, 3000, 2000, MaxBalance - 50}
+	h, err := NewHandle(initBals)
+	if err != nil {
+		t.Fatalf("NewHandle: %v", err)
+	}
+	goBals := slices.Clone(initBals)
+	rng := rand.New(rand.NewPCG(99, 101))
+
+	for round := range 200 {
+		nTx := rng.IntN(40) + 1
+		srcs := make([]int64, nTx)
+		dsts := make([]int64, nTx)
+		amts := make([]int64, nTx)
+		for i := range nTx {
+			srcs[i] = int64(rng.IntN(len(initBals)+1)) - 1
+			dsts[i] = int64(rng.IntN(len(initBals)+1)) - 1
+			amts[i] = rng.Int64N(200) - 5
+		}
+		stH := make([]Status, nTx)
+		stGo := make([]Status, nTx)
+		nH, errH := h.ApplyBatch(srcs, dsts, amts, stH)
+		nGo, errGo := ApplyBatchGo(goBals, srcs, dsts, amts, stGo)
+		if errH != errGo || nH != nGo || !slices.Equal(stH, stGo) {
+			t.Fatalf("round %d mismatch: handle=(%d,%v,%v) go=(%d,%v,%v)", round, nH, errH, stH, nGo, errGo, stGo)
+		}
+	}
+	gotBals, err := h.Balances()
+	if err != nil {
+		t.Fatalf("Balances: %v", err)
+	}
+	if !slices.Equal(gotBals, goBals) {
+		t.Fatalf("final balances mismatch: handle=%v go=%v", gotBals, goBals)
+	}
+	if sumInt64(gotBals) != sumInt64(initBals) {
+		t.Fatalf("conservation violated: got=%d want=%d", sumInt64(gotBals), sumInt64(initBals))
+	}
+
+	// 2. Concurrent goroutines sharing one Handle (must preserve exact supply, 0 races).
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func(seed uint64) {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(seed+7, 333))
+			st := make([]Status, 16)
+			for range 100 {
+				srcs := make([]int64, 16)
+				dsts := make([]int64, 16)
+				amts := make([]int64, 16)
+				for i := range 16 {
+					srcs[i] = int64(r.IntN(4))
+					dsts[i] = int64(r.IntN(4))
+					amts[i] = r.Int64N(100) + 1
+				}
+				if _, err := h.ApplyBatch(srcs, dsts, amts, st); err != nil {
+					t.Errorf("concurrent handle apply failed: %v", err)
+					return
+				}
+			}
+		}(uint64(w))
+	}
+	wg.Wait()
+	afterConc, err := h.Balances()
+	if err != nil {
+		t.Fatalf("Balances after concurrency: %v", err)
+	}
+	if sumInt64(afterConc) != sumInt64(initBals) {
+		t.Fatalf("conservation violated after concurrency: got=%d want=%d", sumInt64(afterConc), sumInt64(initBals))
+	}
+
+	// 3. Poison-on-trap: deliberate trap returns ErrCoreTrapped, subsequent calls return ErrHandlePoisoned!
+	if err := h.triggerForcedTrapForTest(); err != ErrCoreTrapped {
+		t.Fatalf("expected ErrCoreTrapped on handle trap, got %v", err)
+	}
+	if _, err := h.ApplyBatch([]int64{0}, []int64{1}, []int64{10}, make([]Status, 1)); err != ErrHandlePoisoned {
+		t.Fatalf("expected ErrHandlePoisoned after trap, got %v", err)
+	}
+	if _, err := h.Balances(); err != ErrHandlePoisoned {
+		t.Fatalf("expected ErrHandlePoisoned on Balances after trap, got %v", err)
+	}
+
+	h.Close()
+	h.Close() // idempotent close
+	if _, err := h.Balances(); err != ErrHandleClosed {
+		t.Fatalf("expected ErrHandleClosed after Close, got %v", err)
+	}
+	if live := LiveAllocs(); live != 0 {
+		t.Fatalf("Perceus leak after Handle.Close: live=%d", live)
+	}
+}
+
 func makeBenchBatch(nAcc, nTx int) ([]int64, []int64, []int64, []int64) {
 	rng := rand.New(rand.NewPCG(77, 88))
 	bals := make([]int64, nAcc)
 	for i := range bals {
-		bals[i] = 1_000_000
+		bals[i] = 500_000_000_000 // large enough that repeated stateful batches stay funded
 	}
 	srcs := make([]int64, nTx)
 	dsts := make([]int64, nTx)
@@ -297,6 +390,18 @@ func BenchmarkBatchSizes(b *testing.B) {
 				_, _ = ApplyBatchWireAion(wire)
 			}
 		})
+		h, err := NewHandle(initBals)
+		if err != nil {
+			b.Fatal(err)
+		}
+		// Warm scratch buffers once (steady-state persistent ledger).
+		_, _ = h.ApplyBatch(srcs, dsts, amts, stats)
+		b.Run("AionHandleCGO/tx="+itoa(nTx), func(b *testing.B) {
+			for b.Loop() {
+				_, _ = h.ApplyBatch(srcs, dsts, amts, stats)
+			}
+		})
+		h.Close()
 	}
 }
 

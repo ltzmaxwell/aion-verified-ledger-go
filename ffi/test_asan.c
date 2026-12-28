@@ -54,6 +54,21 @@ int main(void) {
     assert(aion_ledger_test_forced_trap() == AION_LEDGER_ERR_TRAPPED);
     assert(aion_ledger_live_allocs() == 0);
 
-    printf("ASAN_UBSAN_ALL_PASS (8 threads x 150 batches, 0 leaks)\n");
+    // 4. Stateful handle lifecycle + poison-on-trap + 0 leaks under ASan/UBSan.
+    int64_t init_b[4] = {1000, 1000, 1000, 1000};
+    int64_t err_code = 0;
+    AionLedgerHandle* h = aion_ledger_new(init_b, 4, &err_code);
+    assert(h != NULL && err_code == 0);
+    int64_t hs[2] = {0, 1}, hd[2] = {1, 2}, ha[2] = {100, 50}, hst[2] = {0, 0};
+    assert(aion_ledger_handle_apply(h, hs, hd, ha, hst, 2) == 2);
+    int64_t out_b[4] = {0};
+    assert(aion_ledger_handle_balances(h, out_b, 4) == 4);
+    assert(out_b[0] == 900 && out_b[1] == 1050 && out_b[2] == 1050 && out_b[3] == 1000);
+    assert(aion_ledger_handle_test_forced_trap(h) == AION_LEDGER_ERR_TRAPPED);
+    assert(aion_ledger_handle_apply(h, hs, hd, ha, hst, 2) == AION_LEDGER_ERR_POISONED);
+    aion_ledger_free(h);
+    assert(aion_ledger_live_allocs() == 0);
+
+    printf("ASAN_UBSAN_ALL_PASS (8 threads x 150 batches + stateful handle, 0 leaks)\n");
     return 0;
 }

@@ -1,4 +1,4 @@
-.PHONY: all prove codegen test test-aion test-go test-asan test-auditdiff demo-tampered bench
+.PHONY: all prove codegen codegen-wasm test test-aion test-go test-asan test-auditdiff demo-tampered bench
 
 AIONC ?= ./.tools/aionc
 GO    ?= go
@@ -11,6 +11,10 @@ prove:
 codegen:
 	AION_CAPTURE_C=$(PWD)/ffi/ledger_gen.c CC=$(PWD)/scripts/capture_c.sh \
 		$(AIONC) build --no-cache --atomic-rc --viper --no-viper-daemon --viper-opt -o /tmp/ledger_capture_dummy aion/ledger.ao
+
+# Requires aionc >= PR #87 (aionc emit-c --freestanding --no-main).
+codegen-wasm:
+	$(AIONC) emit-c --freestanding --no-main --viper --no-viper-daemon --viper-opt -o ffi/ledger_wasm_gen.c aion/ledger.ao
 
 test-aion:
 	$(AIONC) test aion
