@@ -1,5 +1,7 @@
 # `aion-verified-ledger-go`
 
+[![CI & Contract Diff Gate](https://github.com/ltzmaxwell/aion-verified-ledger-go/actions/workflows/audit-gate.yml/badge.svg)](https://github.com/ltzmaxwell/aion-verified-ledger-go/actions/workflows/audit-gate.yml)
+
 A standalone reference embedding of a **formally verified, zero-capability Aion batch-transfer ledger core** inside an existing Go service, paired with a **base-branch Contract & Capability Audit Diff PR gate** (`tools/auditdiff`).
 
 - **Pinned compiler commit:** see [`AIONC_COMMIT`](AIONC_COMMIT) (`a5d1d29f7c1aedda19972e7d00d68ccddeca2366`).
@@ -20,8 +22,8 @@ A standalone reference embedding of a **formally verified, zero-capability Aion 
    - **Compile-time `--atomic-rc` enforcement:** `#ifdef AION_SINGLE_THREADED -> #error` guarantees safe concurrent multi-goroutine Go calls.
    - **Copy-in / copy-out isolation:** no Aion Perceus RC pointers ever escape to Go; `aion_ledger_live_allocs()` returns `0` after every call.
    - **C-local trap fence (`setjmp`/`longjmp` strictly inside C, never crossing Go frames):** an unexpected runtime trap returns `ErrCoreTrapped` (`-99`) instead of killing the Go process.
-4. **Anti-Gaming PR Gate (`tools/auditdiff` + `ci/audit-gate.yml`):**
-   - Copy [`ci/audit-gate.yml`](ci/audit-gate.yml) to `.github/workflows/audit-gate.yml` to enable the hardened GitHub Actions gate.
+4. **Anti-Gaming PR Gate (`tools/auditdiff` + `.github/workflows/audit-gate.yml`):**
+   - Live GitHub Actions workflow in [`.github/workflows/audit-gate.yml`](.github/workflows/audit-gate.yml) (publishes the Contract & Capability Diff table directly to `$GITHUB_STEP_SUMMARY`).
    - Reads policy and baseline contracts **strictly from the trusted base branch** (never from the PR head; `pull_request` with zero secrets, never `pull_request_target`).
    - Blocks PRs that **weaken or delete `ensures` / `invariant` / `proof_assert`**, **add `requires` to the FFI entrypoint**, **introduce any new capability (`Net`, `Dir`, `OS`, ...)**, or **add `extern "C"`** — even when Viper Silicon still passes on the weakened PR!
 

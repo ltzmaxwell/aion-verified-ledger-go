@@ -55,11 +55,15 @@ jobs:
 
       - name: Run Contract & Capability Audit Diff Gate
         run: |
+          set +e
           go run ./tools/auditdiff \
             --aionc ./.tools/aionc \
             --base /tmp/aion-base/ledger.ao \
             --head aion/ledger.ao \
-            --policy /tmp/aion-base/audit_policy.json
+            --policy /tmp/aion-base/audit_policy.json | tee /tmp/auditdiff_report.md
+          RC=${PIPESTATUS[0]}
+          cat /tmp/auditdiff_report.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"
 
       - name: Verify Viper Silicon proof, regenerate C11 FFI, and run full test suite (Aion + Go -race + C ASan/UBSan + auditdiff + tampered PR demo)
         run: |
